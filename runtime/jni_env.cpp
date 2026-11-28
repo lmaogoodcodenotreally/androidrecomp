@@ -1199,6 +1199,8 @@ void SyncPreferences() {
   if (g_prefs_loaded) SavePrefs();
 }
 
+static const char* CachedEnv(const char* key);
+
 const char* StoredPreference(const char* key) {
   std::lock_guard<std::mutex> held(g_prefs_lock);
   LoadPrefs();
@@ -1225,7 +1227,7 @@ const char* PreferenceValue(const char* key) {
     char name[96];
     if (snprintf(name, sizeof name, "ARC_PREF_%s", key) <
         static_cast<int>(sizeof name)) {
-      if (const char* v = getenv(name)) {
+      if (const char* v = CachedEnv(name)) {
         TracePreference(key, v);
         return v;
       }
@@ -1519,6 +1521,29 @@ std::string LibraryPathFor(const char* asked) {
   return name;
 }
 
+// ARC_JNI_<method> and ARC_PREF_<key> names are built with snprintf and looked
+// up on every JNI call that returns text or reads a preference. Those are hot;
+// getenv takes the CRT environment lock. The environment is fully set before
+// the guest runs, so a small per-thread table answers repeats without it.
+static const char* CachedEnv(const char* key) {
+  struct Entry {
+    char name[96];
+    const char* value;
+    bool valid;
+  };
+  static thread_local Entry cache[16];
+  static thread_local unsigned next;
+  for (const Entry& e : cache)
+    if (e.valid && strcmp(e.name, key) == 0) return e.value;
+  const char* value = getenv(key);
+  Entry& e = cache[next++ & 15];
+  strncpy(e.name, key, sizeof e.name - 1);
+  e.name[sizeof e.name - 1] = 0;
+  e.value = value;
+  e.valid = true;
+  return value;
+}
+
 const char* TextForMethod(uint64_t id) {  const char* name = MethodName(id);
   if (!name) return nullptr;
   NoteCalled(name);
@@ -1532,7 +1557,7 @@ const char* TextForMethod(uint64_t id) {  const char* name = MethodName(id);
     char var[96];
     if (snprintf(var, sizeof var, "ARC_JNI_%s", name) <
         static_cast<int>(sizeof var)) {
-      if (const char* v = getenv(var)) return v;
+      if (const char* v = CachedEnv(var)) return v;
     }
   }
   if (const char* v = LocaleOverride(name)) return v;
