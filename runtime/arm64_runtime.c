@@ -517,6 +517,65 @@ void arc_probe_text(const char* tag, uint64_t address) {
           (unsigned long long)address, (int)n, text);
 }
 
+/* A managed string: object header, int32 length, then UTF-16 at +0x14. */
+void arc_probe_managed_string(const char* tag, uint64_t object) {
+  static const char* enabled;
+  static int looked;
+  if (!looked) { looked = 1; enabled = getenv("ARC_PROBE"); }
+  if (!enabled) return;
+  if (!object || !arc_can_read(object + 0x18, 4)) {
+    fprintf(stderr, "[probe] t%u %s %#llx <unreadable>\n",
+            arc_trace_thread(), tag, (unsigned long long)object);
+    return;
+  }
+  const int n = (int)arc_ld32(object + 0x10);
+  char out[121];
+  int used = 0;
+  for (int i = 0; i < n && i < 120; ++i) {
+    const uint16_t ch = (uint16_t)arc_ld16(object + 0x14 + (uint64_t)i * 2);
+    out[used++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+  }
+  out[used] = 0;
+  fprintf(stderr, "[probe] t%u %s %#llx \"%s\"\n", arc_trace_thread(), tag,
+          (unsigned long long)object, out);
+}
+
+/* Name every object referenced by a SakashoAsyncTaskContext, for identifying
+   the leaf task that never completes. */
+static void arc_probe_print_class(const char* tag, uint64_t value);
+void arc_probe_ctx_fields(const char* tag, uint64_t ctx) {
+  static const char* enabled;
+  static int looked;
+  if (!looked) { looked = 1; enabled = getenv("ARC_PROBE"); }
+  if (!enabled || !ctx || !arc_can_read(ctx + 0x60, 8)) return;
+  fprintf(stderr, "[probe] t%u %s ctx-fields %#llx\n", arc_trace_thread(), tag,
+          (unsigned long long)ctx);
+  for (uint64_t off = 0x18; off <= 0x60; off += 8) {
+    const uint64_t value = arc_ld64(ctx + off);
+    if (!value) continue;
+    fprintf(stderr, "  %s +%#llx = %#llx ", tag, (unsigned long long)off,
+            (unsigned long long)value);
+    arc_probe_print_class(tag, value);
+    /* Char[] here is the task's recorded stack trace; print it. */
+    if (arc_can_read(value + 0x18, 4) && arc_ld32(value + 0x18) > 0 &&
+        arc_ld32(value + 0x18) < 4096) {
+      const int n = (int)arc_ld32(value + 0x18);
+      const uint64_t data = value + 0x20;
+      if (arc_can_read(data, (size_t)n * 2)) {
+        char out[257];
+        int used = 0;
+        for (int i = 0; i < n && used < 256; ++i) {
+          const uint16_t ch = (uint16_t)arc_ld16(data + (uint64_t)i * 2);
+          out[used++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        }
+        out[used] = 0;
+        fprintf(stderr, "  %s text[%#llx] %s\n", tag,
+                (unsigned long long)off, out);
+      }
+    }
+  }
+}
+
 void arc_probe_dump(const char* tag, uint64_t address, uint64_t length) {
   const char* base = getenv("ARC_PROBE_DUMP");
   if (!base || !length) return;
@@ -675,6 +734,8 @@ static int arc_probe_is_class(uint64_t object, const char* want) {
    +0x70, and the director only finishes initializing when every context says
    IsFinished.  The contexts are what a stall has to be attributed to: the
    waiting task's class is the sub task's own state machine. */
+extern uint64_t arc_call_guest(uint64_t fn, const uint64_t* args, int n);
+
 void arc_probe_subtasks(const char* tag, uint64_t director) {
   static const char* enabled;
   static int looked;
@@ -731,6 +792,11 @@ void arc_probe_subtasks(const char* tag, uint64_t director) {
             arc_trace_thread(), tag, i, (unsigned long long)info, completed,
             (unsigned long long)ctx, finished, pending, id);
     if (!finished) {
+      /* Diagnostic: name the subtask itself, not only its result. */
+      if (i < 3) {
+        arc_probe_print_class(tag, arc_ld64(info));
+        arc_probe_print_class(tag, arc_ld64(info + 8));
+      }
       /* +0x18 is the Shelp.Result the context finished with (empty while the
          task runs), +0x28 the task object it is waiting on: its class names
          the coroutine that has to make progress. */
@@ -748,6 +814,7 @@ void arc_probe_subtasks(const char* tag, uint64_t director) {
                 (unsigned)arc_ld8(hop + 0x10), (unsigned)arc_ld8(hop + 0x11),
                 (unsigned)arc_ld8(hop + 0x12),
                 (unsigned long long)arc_ld64(hop + 0x28));
+        if ((int)arc_ld32(hop + 0x20) == 56) arc_probe_ctx_fields(tag, hop);
         const uint64_t next = arc_ld64(hop + 0x28);
         if (next == hop) break;
         hop = next;
