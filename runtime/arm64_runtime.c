@@ -586,7 +586,7 @@ void arc_probe_holder(const char* tag, uint64_t holder) {
           arc_trace_thread(), tag, (unsigned long long)holder,
           (unsigned long long)arc_ld64(holder + 0x48));
   arc_probe_print_class(tag, holder);
-  for (uint64_t off = 0x10; off <= 0x60; off += 8) {
+  for (uint64_t off = 0x10; off <= 0x120; off += 8) {
     const uint64_t v = arc_ld64(holder + off);
     fprintf(stderr, "  %s holder+%#llx = %#llx\n", tag,
             (unsigned long long)off, (unsigned long long)v);
