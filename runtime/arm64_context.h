@@ -127,6 +127,9 @@ void arc_probe_task_start(const char* tag, uint64_t yieldInstr, uint64_t outer,
 void arc_probe_ctx(const char* tag, uint64_t ctx);
 // An object whose class name is the whole answer at a one-branch call site.
 void arc_probe_obj(const char* tag, uint64_t object);
+// Dump a Nabe holder's fields (including managed strings) to identify the
+// bundle that never finishes loading.
+void arc_probe_holder(const char* tag, uint64_t holder);
 // Shelp request lifecycle: module/method id, queue state, retry count.
 void arc_probe_req(const char* tag, uint64_t req);
 // A call site that only needs to record that it was reached.

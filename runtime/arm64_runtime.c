@@ -540,39 +540,58 @@ void arc_probe_managed_string(const char* tag, uint64_t object) {
           (unsigned long long)object, out);
 }
 
-/* Name every object referenced by a SakashoAsyncTaskContext, for identifying
-   the leaf task that never completes. */
+/* Name a managed object's class and dump its pointer/value slots, to identify
+   the exact task an unfinished context is holding.  Budgeted because the
+   subtask dump runs on every poll. */
 static void arc_probe_print_class(const char* tag, uint64_t value);
-void arc_probe_ctx_fields(const char* tag, uint64_t ctx) {
+static void arc_probe_print_string(const char* tag, uint64_t value);
+static int arc_probe_is_class(uint64_t object, const char* want);
+static void arc_probe_obj_fields(const char* tag, const char* what, uint64_t obj,
+                                 unsigned slots) {
   static const char* enabled;
   static int looked;
+  static unsigned budget = 400;
   if (!looked) { looked = 1; enabled = getenv("ARC_PROBE"); }
-  if (!enabled || !ctx || !arc_can_read(ctx + 0x60, 8)) return;
-  fprintf(stderr, "[probe] t%u %s ctx-fields %#llx\n", arc_trace_thread(), tag,
-          (unsigned long long)ctx);
-  for (uint64_t off = 0x18; off <= 0x60; off += 8) {
-    const uint64_t value = arc_ld64(ctx + off);
-    if (!value) continue;
-    fprintf(stderr, "  %s +%#llx = %#llx ", tag, (unsigned long long)off,
-            (unsigned long long)value);
-    arc_probe_print_class(tag, value);
-    /* Char[] here is the task's recorded stack trace; print it. */
-    if (arc_can_read(value + 0x18, 4) && arc_ld32(value + 0x18) > 0 &&
-        arc_ld32(value + 0x18) < 4096) {
-      const int n = (int)arc_ld32(value + 0x18);
-      const uint64_t data = value + 0x20;
-      if (arc_can_read(data, (size_t)n * 2)) {
-        char out[257];
-        int used = 0;
-        for (int i = 0; i < n && used < 256; ++i) {
-          const uint16_t ch = (uint16_t)arc_ld16(data + (uint64_t)i * 2);
-          out[used++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
-        }
-        out[used] = 0;
-        fprintf(stderr, "  %s text[%#llx] %s\n", tag,
-                (unsigned long long)off, out);
-      }
+  if (!enabled || !budget || !obj || (obj & 7) ||
+      !arc_can_read(obj + 0x10, 8)) return;
+  --budget;
+  fprintf(stderr, "[probe] t%u %s obj %s=%#llx\n", arc_trace_thread(), tag,
+          what, (unsigned long long)obj);
+  arc_probe_print_class(tag, obj);
+  for (unsigned k = 0; k < slots; ++k) {
+    const uint64_t off = 0x10 + (uint64_t)k * 8;
+    if (!arc_can_read(obj + off, 8)) break;
+    const uint64_t v = arc_ld64(obj + off);
+    fprintf(stderr, "  %s %s+%#llx = %#llx\n", tag, what,
+            (unsigned long long)off, (unsigned long long)v);
+    if (v && !(v & 7)) {
+      arc_probe_print_class(tag, v);
+      if (arc_probe_is_class(v, "MonoTypeInfo") ||
+          arc_probe_is_class(v, "RuntimeConstructorInfo") ||
+          arc_probe_is_class(v, "RuntimeType"))
+        arc_probe_obj_fields(tag, "typeinfo", v, 12);
     }
+    arc_probe_print_string(tag, v);
+  }
+}
+
+/* Called from the refresh-master coroutine's state-5 path: the holder whose
+   IsLoading never clears is the real gate.  Own budget, independent of the
+   per-subtask dumps that run at the same time. */
+void arc_probe_holder(const char* tag, uint64_t holder) {
+  static unsigned budget = 20;
+  if (!budget-- || !holder || (holder & 7) || !arc_can_read(holder + 0x50, 8))
+    return;
+  fprintf(stderr, "[probe] t%u %s holder=%#llx state=%#llx\n",
+          arc_trace_thread(), tag, (unsigned long long)holder,
+          (unsigned long long)arc_ld64(holder + 0x48));
+  arc_probe_print_class(tag, holder);
+  for (uint64_t off = 0x10; off <= 0x60; off += 8) {
+    const uint64_t v = arc_ld64(holder + off);
+    fprintf(stderr, "  %s holder+%#llx = %#llx\n", tag,
+            (unsigned long long)off, (unsigned long long)v);
+    if (v && !(v & 7)) arc_probe_print_class(tag, v);
+    arc_probe_print_string(tag, v);
   }
 }
 
@@ -802,6 +821,7 @@ void arc_probe_subtasks(const char* tag, uint64_t director) {
          the coroutine that has to make progress. */
       arc_probe_print_class(tag, arc_ld64(ctx + 0x18));
       uint64_t hop = arc_ld64(ctx + 0x28);
+      uint64_t leaf = 0;
       int depth = 0;
       for (; depth < 6; ++depth) {
         if (!arc_probe_is_class(hop, "SakashoAsyncTaskContext")) break;
@@ -814,11 +834,15 @@ void arc_probe_subtasks(const char* tag, uint64_t director) {
                 (unsigned)arc_ld8(hop + 0x10), (unsigned)arc_ld8(hop + 0x11),
                 (unsigned)arc_ld8(hop + 0x12),
                 (unsigned long long)arc_ld64(hop + 0x28));
-        if ((int)arc_ld32(hop + 0x20) == 56) arc_probe_ctx_fields(tag, hop);
+        if ((int)arc_ld32(hop + 0x20) == 56)
+          arc_probe_obj_fields(tag, "ctx56", hop, 12);
+        leaf = hop;
         const uint64_t next = arc_ld64(hop + 0x28);
         if (next == hop) break;
         hop = next;
       }
+      if (leaf && !arc_ld64(leaf + 0x28))
+        arc_probe_obj_fields(tag, "leaf", leaf, 14);
       if (hop) {
         fprintf(stderr, "[probe] t%u %s [%d] end%d=%#llx\n", arc_trace_thread(),
                 tag, i, depth, (unsigned long long)hop);
